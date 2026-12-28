@@ -1,4 +1,4 @@
-"""Non-blocking Supabase upload + JSONB/case/audit upsert (+ local fallback)."""
+"""Non-blocking Supabase upload + JSONB/case/audit/profile/conversation store (+ local fallback)."""
 
 # app/services/storage.py
 import logging
@@ -14,11 +14,15 @@ from app.services.masking import compute_sha256
 
 logger = logging.getLogger(__name__)
 
-# Local fallback store (used only when Supabase env vars are unset)
+# Local fallback / fast sliding-window memory caches
 _MEM_RAW_INGEST: list[dict] = []
 _MEM_CASES: dict[str, dict] = {}
 _MEM_AUDIT_LOG: list[dict] = []
-_MEM_SESSIONS: dict[str, dict] = {}  # chat_id -> {case_id, followup_count, language, history}
+_MEM_PROFILES: dict[str, dict] = {}
+_MEM_CONVERSATIONS: dict[str, list[dict]] = {}  # case_id -> messages
+_MEM_SESSIONS: dict[str, dict] = {}  # chat_id -> {case_id, followup_count, language, applicant_name, history}
+
+SLIDING_WINDOW_SIZE = 6
 
 
 @lru_cache
@@ -119,12 +123,119 @@ def log_case_audit_event(
         _MEM_AUDIT_LOG.append(entry)
 
 
+def get_applicant_profile(chat_id: str) -> Optional[dict]:
+    """Fetch stored applicant name, preferred language, and active case for a Telegram ID."""
+    sb = get_supabase()
+    if sb:
+        try:
+            res = (
+                sb.table("applicant_profiles")
+                .select("*")
+                .eq("telegram_chat_id", chat_id)
+                .maybe_single()
+                .execute()
+            )
+            return res.data if res else None
+        except Exception:
+            logger.warning("[Storage] Could not read applicant_profiles for %s", chat_id)
+            return _MEM_PROFILES.get(chat_id)
+    return _MEM_PROFILES.get(chat_id)
+
+
+def upsert_applicant_profile(
+    chat_id: str,
+    applicant_name: Optional[str] = None,
+    preferred_language: Optional[str] = None,
+    active_case_id: Optional[str] = None,
+    clear_active_case: bool = False,
+) -> dict:
+    """Persist applicant name, preferred language, and active case ID per Telegram ID."""
+    existing = get_applicant_profile(chat_id) or {}
+    payload = {
+        "telegram_chat_id": chat_id,
+        "applicant_name": applicant_name if applicant_name else existing.get("applicant_name"),
+        "preferred_language": preferred_language or existing.get("preferred_language") or "en-IN",
+        "active_case_id": None if clear_active_case else (active_case_id or existing.get("active_case_id")),
+    }
+    _MEM_PROFILES[chat_id] = payload
+    sb = get_supabase()
+    if sb:
+        try:
+            sb.table("applicant_profiles").upsert(payload, on_conflict="telegram_chat_id").execute()
+        except Exception:
+            logger.warning("[Storage] Failed to upsert applicant_profiles for %s", chat_id)
+    return payload
+
+
+def append_conversation_message(
+    case_id: str,
+    chat_id: str,
+    role: str,
+    content: str,
+    message_type: str = "text",
+) -> None:
+    """Persist a masked turn to case_conversations and update the fast sliding window."""
+    if not content:
+        return
+    entry = {
+        "case_id": case_id,
+        "telegram_chat_id": chat_id,
+        "role": role,
+        "message_type": message_type,
+        "content": content[:2000],
+    }
+    _MEM_CONVERSATIONS.setdefault(case_id, []).append(entry)
+    sb = get_supabase()
+    if sb:
+        try:
+            sb.table("case_conversations").insert(entry).execute()
+        except Exception:
+            logger.warning("[Storage] Failed to insert case_conversations for %s", case_id)
+
+
+def get_recent_conversation(case_id: str, limit: int = SLIDING_WINDOW_SIZE) -> list[dict]:
+    """Hydrate fast sliding window from persistent Postgres case_conversations."""
+    sb = get_supabase()
+    if sb:
+        try:
+            res = (
+                sb.table("case_conversations")
+                .select("role, content")
+                .eq("case_id", case_id)
+                .order("created_at", desc=True)
+                .limit(limit)
+                .execute()
+            )
+            rows = list(reversed(res.data or []))
+            return [{"role": r["role"], "text": r["content"][:500]} for r in rows]
+        except Exception:
+            logger.warning("[Storage] Failed to read case_conversations for %s", case_id)
+    rows = _MEM_CONVERSATIONS.get(case_id, [])[-limit:]
+    return [{"role": r["role"], "text": r["content"][:500]} for r in rows]
+
+
 def get_or_create_session(chat_id: str) -> dict:
-    """Track active case, follow-up count, language, and masked turn history per user."""
-    return _MEM_SESSIONS.get(chat_id, {})
+    """Return fast in-memory session, hydrating from Supabase profiles/conversations on miss."""
+    if chat_id in _MEM_SESSIONS:
+        return _MEM_SESSIONS[chat_id]
+
+    profile = get_applicant_profile(chat_id) or {}
+    active_case_id = profile.get("active_case_id")
+    history = get_recent_conversation(active_case_id) if active_case_id else []
+    session = {
+        "case_id": active_case_id,
+        "followup_count": len([h for h in history if h["role"] == "assistant"]),
+        "language": profile.get("preferred_language") or "en-IN",
+        "applicant_name": profile.get("applicant_name"),
+        "history": history,
+    }
+    _MEM_SESSIONS[chat_id] = session
+    return session
 
 
 def save_session(chat_id: str, session_data: dict) -> None:
+    if "history" in session_data:
+        session_data = {**session_data, "history": session_data["history"][-SLIDING_WINDOW_SIZE:]}
     _MEM_SESSIONS[chat_id] = session_data
 
 

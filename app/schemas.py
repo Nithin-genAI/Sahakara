@@ -35,6 +35,8 @@ class SuspectDetails(BaseModel):
 
 class ExtractedCaseRecord(BaseModel):
     case_id: str
+    telegram_chat_id: Optional[str] = None
+    applicant_name: Optional[str] = None
     category: CategoryType = "other_cybercrime"
     sub_category: Optional[str] = None
 
@@ -66,7 +68,9 @@ class ExtractedCaseRecord(BaseModel):
     missing_fields: list[str] = Field(default_factory=list)
     ncrp_warnings: list[str] = Field(default_factory=list)
     readiness_score: float = 0.0
-    status: Literal["needs_followup", "ready_for_handoff", "manual_review"] = "needs_followup"
+    status: Literal[
+        "needs_followup", "awaiting_confirmation", "ready_for_handoff", "manual_review"
+    ] = "needs_followup"
 
 
 class ValidationVerdict(BaseModel):
@@ -75,4 +79,4 @@ class ValidationVerdict(BaseModel):
     missing_mandatory: list[str]
     missing_optional: list[str]
     ncrp_warnings: list[str]
-    route_to: Literal["handoff", "followup", "manual_review"]
+    route_to: Literal["confirm", "handoff", "followup", "manual_review"]

@@ -4,6 +4,7 @@
 import asyncio
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -21,6 +22,30 @@ SUPPORTED_TTS_LANGS = {
     "hi-IN", "en-IN", "bn-IN", "gu-IN", "kn-IN",
     "ml-IN", "mr-IN", "pa-IN", "ta-IN", "te-IN",
 }
+_ALLOWED_TIMBRE_TAGS = {"<pauses>", "<exhales>", "<slow>"}
+
+
+def add_vachana_prosody(text: str, mode: str = "followup") -> str:
+    """
+    Add sparse, documented Timbre v3.0 audio tags (<pauses>, <exhales>, <slow>)
+    only where natural — never shown in Telegram chat text.
+    """
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if not clean:
+        return ""
+    # Split into natural sentences (supports Devanagari danda too)
+    parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", clean) if p.strip()]
+    if not parts:
+        return clean
+
+    if mode in {"followup", "handoff"} and len(parts) >= 2:
+        parts[0] = f"<exhales> {parts[0]}"
+        parts[-1] = f"<pauses> {parts[-1]}"
+    elif mode == "confirm" and len(parts) >= 1:
+        parts[0] = f"<pauses> <slow> {parts[0]}"
+    elif len(parts) >= 2:
+        parts[1] = f"<pauses> {parts[1]}"
+    return " ".join(parts)
 
 
 def split_audio_into_chunks(audio_path: str, chunk_ms: int = 25_000) -> list[str]:
@@ -117,7 +142,14 @@ async def synthesize_speech(
     """
     settings = get_settings()
     lang = language_code if language_code in SUPPORTED_TTS_LANGS else "en-IN"
-    clean_text = " ".join((text or "").replace("_", " ").replace("*", "").replace("`", "").split())
+    # Preserve only documented Timbre v3.0 prosody tags; strip stray markdown/tags
+    cleaned = (text or "").replace("_", " ").replace("*", "").replace("`", "")
+    cleaned = re.sub(
+        r"<[^>]+>",
+        lambda m: m.group(0) if m.group(0) in _ALLOWED_TIMBRE_TAGS else "",
+        cleaned,
+    )
+    clean_text = " ".join(cleaned.split())
     payload = {
         "text": clean_text[:2048],
         "voice": voice,

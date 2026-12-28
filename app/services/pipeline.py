@@ -11,14 +11,23 @@ from typing import Optional
 from app.schemas import ExtractedCaseRecord, SuspectDetails
 from app.services.masking import check_ncrp_file_constraints, mask_sensitive_ids, sanitize_for_ncrp
 from app.services.storage import (
+    SLIDING_WINDOW_SIZE,
+    append_conversation_message,
+    get_applicant_profile,
     get_case,
     get_or_create_session,
     log_case_audit_event,
     persist_raw_evidence,
     save_session,
+    upsert_applicant_profile,
     upsert_case_record,
 )
-from app.services.stt_tts import SUPPORTED_TTS_LANGS, synthesize_speech, transcribe_audio
+from app.services.stt_tts import (
+    SUPPORTED_TTS_LANGS,
+    add_vachana_prosody,
+    synthesize_speech,
+    transcribe_audio,
+)
 from app.services.validator import CORE_GOLDEN_HOUR_FIELDS, evaluate_ncrp_readiness
 from app.services.vlm_extractor import draft_native_reply, extract_incident_single_pass
 
@@ -26,10 +35,11 @@ logger = logging.getLogger(__name__)
 
 # Human-readable labels so Gnani TTS never reads raw schema keys aloud
 FIELD_LABELS: dict[str, str] = {
+    "applicant_name": "your full name",
     "incident_timestamp": "date and time of the incident",
     "incident_details": "brief description of what happened",
-    "complainant_id_uri": "photo of your government ID",
-    "media_uris": "screenshot or photo evidence",
+    "complainant_id_uri": "clear photo of your government ID",
+    "media_uris": "payment screenshot or relevant evidence photo",
     "bank_wallet_merchant": "bank or payment app name",
     "utr_number": "UTR or transaction reference number",
     "transaction_date": "date of the transaction",
@@ -62,6 +72,177 @@ def _merge_suspect_details(existing: dict, incoming: dict) -> SuspectDetails:
     return SuspectDetails(**merged)
 
 
+def build_confirmation_card(record: ExtractedCaseRecord) -> tuple[str, dict]:
+    """Build structured case confirmation summary + Telegram InlineKeyboardMarkup."""
+    lines = [
+        f"Case Review ({record.case_id})",
+        f"Applicant: {record.applicant_name or '-'}",
+        f"Category: {record.category.replace('_', ' ').title()}",
+        f"Incident Date/Time: {record.incident_timestamp or '-'}",
+    ]
+    if record.category == "financial_fraud":
+        lines.extend([
+            f"Bank/Wallet: {record.bank_wallet_merchant or '-'}",
+            f"UTR / Txn ID: {record.utr_number or '-'}",
+            f"Transaction Date: {record.transaction_date or '-'}",
+            f"Fraud Amount: INR {record.monetary_loss if record.monetary_loss is not None else '-'}",
+        ])
+    id_status = f"Uploaded ({record.complainant_id_type or 'ID'})" if record.complainant_id_uri else "Missing"
+    evidence_count = len([u for u in record.media_uris if u != record.complainant_id_uri])
+    lines.extend([
+        f"National ID: {id_status}",
+        f"Evidence Files: {evidence_count}",
+        f"Details: {record.incident_details[:400]}",
+    ])
+    suspect = record.suspect_details
+    if suspect.mobile_no or suspect.email_id or suspect.urls_or_handles or suspect.bank_account_no:
+        lines.append(
+            f"Suspect: {suspect.mobile_no or ''} {suspect.email_id or ''} "
+            f"{suspect.bank_account_no or ''} {', '.join(suspect.urls_or_handles)}".strip()
+        )
+    lines.append("\nPlease verify the details above before submitting.")
+
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Confirm & Submit", "callback_data": f"confirm_case:{record.case_id}"},
+                {"text": "✏️ Edit / Add More", "callback_data": f"edit_case:{record.case_id}"},
+            ]
+        ]
+    }
+    return "\n".join(lines), keyboard
+
+
+async def _synthesize_safe(case_id: str, text: str, language_code: str, mode: str) -> Optional[bytes]:
+    """Apply sparse Vachana prosody tags and synthesize speech without blocking persistence."""
+    spoken_plain = re.sub(r"\s*\(GH-[A-Z0-9]+\)\s*$", "", text or "").strip()
+    spoken_tagged = add_vachana_prosody(spoken_plain, mode=mode)
+    try:
+        return await synthesize_speech(spoken_tagged, language_code=language_code)
+    except Exception:
+        logger.warning("[TTS] Failed for case=%s lang=%s; falling back to text", case_id, language_code, exc_info=True)
+        log_case_audit_event(case_id=case_id, event_type="tts_fallback", details={"language": language_code})
+        return None
+
+
+async def start_new_case(chat_id: str) -> dict:
+    """Create a fresh case ID while preserving applicant name & language for this Telegram ID."""
+    profile = get_applicant_profile(chat_id) or {}
+    applicant_name = profile.get("applicant_name")
+    lang = profile.get("preferred_language") or "en-IN"
+    new_case_id = f"GH-{uuid.uuid4().hex[:8].upper()}"
+
+    upsert_applicant_profile(
+        chat_id,
+        applicant_name=applicant_name,
+        preferred_language=lang,
+        active_case_id=new_case_id,
+    )
+    save_session(
+        chat_id,
+        {
+            "case_id": new_case_id,
+            "followup_count": 0,
+            "language": lang,
+            "applicant_name": applicant_name,
+            "history": [],
+        },
+    )
+    log_case_audit_event(new_case_id, "case_started", {"chat_id": chat_id, "applicant_name": applicant_name})
+
+    reply_text = await draft_native_reply(
+        mode="new_case",
+        language_code=lang,
+        category="other_cybercrime",
+        case_id=new_case_id,
+        applicant_name=applicant_name,
+    )
+    append_conversation_message(new_case_id, chat_id, "assistant", reply_text, "system")
+    reply_audio = await _synthesize_safe(new_case_id, reply_text, lang, mode="new_case")
+    return {"case_id": new_case_id, "reply_text": reply_text, "reply_audio_bytes": reply_audio}
+
+
+async def confirm_and_submit_case(case_id: str, chat_id: str) -> dict:
+    """Finalize case upon user tapping Confirm & Submit inline button."""
+    existing = get_case(case_id)
+    if not existing:
+        return {"ok": False, "message": "Case not found. Use /new_case to start a report."}
+    if existing.get("telegram_chat_id") and existing["telegram_chat_id"] != chat_id:
+        return {"ok": False, "message": "This case does not belong to your chat."}
+    if existing.get("status") == "ready_for_handoff":
+        return {"ok": True, "already_submitted": True, "case_id": case_id, "message": f"Report ({case_id}) is already submitted."}
+
+    existing["status"] = "ready_for_handoff"
+    record = ExtractedCaseRecord(**existing)
+    saved_case = upsert_case_record(record)
+    log_case_audit_event(
+        case_id,
+        "case_confirmed_submitted",
+        {"chat_id": chat_id, "applicant_name": record.applicant_name, "category": record.category},
+    )
+
+    lang = record.detected_language or "en-IN"
+    reply_text = await draft_native_reply(
+        mode="handoff",
+        language_code=lang,
+        category=record.category,
+        case_id=case_id,
+        applicant_name=record.applicant_name,
+    )
+    append_conversation_message(case_id, chat_id, "assistant", reply_text, "callback")
+    reply_audio = await _synthesize_safe(case_id, reply_text, lang, mode="handoff")
+
+    # Clear active case ID so next message starts fresh, while keeping applicant name & language
+    upsert_applicant_profile(
+        chat_id,
+        applicant_name=record.applicant_name,
+        preferred_language=lang,
+        clear_active_case=True,
+    )
+    save_session(
+        chat_id,
+        {
+            "case_id": None,
+            "followup_count": 0,
+            "language": lang,
+            "applicant_name": record.applicant_name,
+            "history": [],
+        },
+    )
+    return {
+        "ok": True,
+        "case": saved_case,
+        "reply_text": reply_text,
+        "reply_audio_bytes": reply_audio,
+    }
+
+
+async def reopen_case_for_edit(case_id: str, chat_id: str) -> dict:
+    """Keep case open so applicant can send updated voice, text, or screenshot."""
+    existing = get_case(case_id)
+    if not existing:
+        return {"ok": False, "message": "Case not found. Use /new_case to start a report."}
+    if existing.get("telegram_chat_id") and existing["telegram_chat_id"] != chat_id:
+        return {"ok": False, "message": "This case does not belong to your chat."}
+
+    existing["status"] = "needs_followup"
+    record = ExtractedCaseRecord(**existing)
+    upsert_case_record(record)
+    log_case_audit_event(case_id, "case_reopened_for_edit", {"chat_id": chat_id})
+    upsert_applicant_profile(
+        chat_id,
+        applicant_name=record.applicant_name,
+        preferred_language=record.detected_language,
+        active_case_id=case_id,
+    )
+    session = get_or_create_session(chat_id)
+    save_session(chat_id, {**session, "case_id": case_id})
+    return {
+        "ok": True,
+        "message": f"Okay, send the updated details for {case_id} by voice note, text, or screenshot.",
+    }
+
+
 async def process_intake_turn(
     chat_id: str,
     text_message: Optional[str] = None,
@@ -85,6 +266,7 @@ async def process_intake_turn(
     file_hashes = list(existing_case.get("file_hashes", []))
     ncrp_warnings = list(existing_case.get("ncrp_warnings", []))
     detected_lang = session.get("language", "en-IN")
+    stored_applicant_name = session.get("applicant_name") or existing_case.get("applicant_name")
     combined_text_parts = [text_message] if text_message else []
     latest_image_uri: Optional[str] = None
 
@@ -122,16 +304,28 @@ async def process_intake_turn(
     raw_text = "\n".join(combined_text_parts).strip()
     masked_text, found_id_types = mask_sensitive_ids(raw_text)
 
-    # Single-pass VLM extraction (AMD Token Lab) with IST reference & turn history
+    # Persist masked user message in dedicated Postgres conversation table
+    user_msg_type = "audio" if audio_bytes else ("image" if image_bytes else "text")
+    user_log_text = masked_text or ("[screenshot uploaded]" if image_bytes else "")
+    append_conversation_message(case_id, chat_id, "user", user_log_text, user_msg_type)
+
+    # Single-pass VLM extraction (AMD Token Lab) with IST date/day/time & sliding window
     extracted = await extract_incident_single_pass(
         masked_transcript=masked_text or "See attached screenshot.",
         image_bytes_list=[image_bytes] if image_bytes else [],
         existing_context=_compact_context(existing_case),
-        conversation_history=history[-6:],
+        conversation_history=history[-SLIDING_WINDOW_SIZE:],
     )
     vlm_lang = extracted.pop("detected_language", None)
     if audio_bytes is None and isinstance(vlm_lang, str) and vlm_lang in SUPPORTED_TTS_LANGS:
         detected_lang = vlm_lang
+
+    extracted_name = extracted.pop("applicant_name", None)
+    applicant_name = (
+        extracted_name.strip()
+        if isinstance(extracted_name, str) and extracted_name.strip()
+        else stored_applicant_name
+    )
 
     all_masked_types = sorted(
         set(existing_case.get("masked_id_types_found", []))
@@ -164,6 +358,8 @@ async def process_intake_turn(
 
     record = ExtractedCaseRecord(
         case_id=case_id,
+        telegram_chat_id=chat_id,
+        applicant_name=applicant_name,
         category=merged.get("category", "other_cybercrime"),
         sub_category=merged.get("sub_category"),
         incident_timestamp=merged.get("incident_timestamp"),
@@ -183,67 +379,71 @@ async def process_intake_turn(
         ncrp_warnings=sorted(set(ncrp_warnings)),
     )
 
-    # --- STEP 3: Adaptive NCRP Validation ---
+    # --- STEP 3: Strict-Mandatory NCRP Validation ---
     verdict = evaluate_ncrp_readiness(record, followup_count=followup_count)
     record.missing_fields = verdict.missing_mandatory
     record.ncrp_warnings = verdict.ncrp_warnings
     record.readiness_score = verdict.readiness_score
 
-    # --- STEP 4: Draft Adaptive Native-Language Reply ---
-    if verdict.route_to == "followup":
+    # --- STEP 4: Draft Adaptive Native-Language Reply / Confirmation Card ---
+    reply_markup: Optional[dict] = None
+    summary_text: Optional[str] = None
+    prosody_mode = "followup"
+
+    if verdict.route_to == "confirm":
+        record.status = "awaiting_confirmation"
+        prosody_mode = "confirm"
+        summary_text, reply_markup = build_confirmation_card(record)
+        reply_text = await draft_native_reply(
+            mode="confirm",
+            language_code=detected_lang,
+            category=record.category,
+            case_id=case_id,
+            applicant_name=applicant_name,
+        )
+    else:
         record.status = "needs_followup"
-        core_keys = CORE_GOLDEN_HOUR_FIELDS.get(record.category, ["incident_timestamp", "incident_details"])
-        ask_fields = [f for f in core_keys if f in verdict.missing_mandatory] or ["incident_details"]
-        ask_phrases = _humanize_fields(ask_fields)
+        core_keys = CORE_GOLDEN_HOUR_FIELDS.get(record.category, list(FIELD_LABELS.keys()))
+        ask_fields = [f for f in core_keys if f in verdict.missing_mandatory] or verdict.missing_mandatory
         reply_text = await draft_native_reply(
             mode="followup",
             language_code=detected_lang,
             category=record.category,
             case_id=case_id,
-            missing_phrases=ask_phrases,
+            missing_phrases=_humanize_fields(ask_fields),
             captured_summary=record.incident_details[:240],
+            applicant_name=applicant_name,
+            is_first_turn=(followup_count == 0),
         )
-        history.append({"role": "user", "text": masked_text[:500]})
-        history.append({"role": "assistant", "text": reply_text[:500]})
-        save_session(
-            chat_id,
-            {
-                "case_id": case_id,
-                "followup_count": followup_count + 1,
-                "language": detected_lang,
-                "history": history[-6:],
-            },
-        )
-    else:
-        record.status = "manual_review" if verdict.route_to == "manual_review" else "ready_for_handoff"
-        reply_text = await draft_native_reply(
-            mode="handoff",
-            language_code=detected_lang,
-            category=record.category,
-            case_id=case_id,
-            missing_phrases=_humanize_fields(verdict.missing_mandatory),
-        )
-        save_session(chat_id, {})
 
-    logger.info(
-        "[Pipeline] case=%s lang=%s category=%s conf=%.2f route=%s missing=%s loop=%d reply_chars=%d",
-        case_id,
-        detected_lang,
-        record.category,
-        record.confidence,
-        verdict.route_to,
-        verdict.missing_mandatory,
-        followup_count,
-        len(reply_text),
+    history.append({"role": "user", "text": user_log_text[:500]})
+    history.append({"role": "assistant", "text": reply_text[:500]})
+
+    # --- STEP 5: Persist Profile, Conversation, Case & Audit Log BEFORE TTS ---
+    upsert_applicant_profile(
+        chat_id,
+        applicant_name=applicant_name,
+        preferred_language=detected_lang,
+        active_case_id=case_id,
     )
-
-    # --- STEP 5: Persist Case & Audit Log BEFORE TTS ---
+    append_conversation_message(case_id, chat_id, "assistant", reply_text, "text")
+    save_session(
+        chat_id,
+        {
+            "case_id": case_id,
+            "followup_count": followup_count + 1,
+            "language": detected_lang,
+            "applicant_name": applicant_name,
+            "history": history[-SLIDING_WINDOW_SIZE:],
+        },
+    )
     saved_case = upsert_case_record(record)
     log_case_audit_event(
         case_id=case_id,
         event_type=f"turn_{verdict.route_to}",
         details={
             "loop": followup_count,
+            "applicant_name": applicant_name,
             "detected_language": detected_lang,
             "readiness_score": verdict.readiness_score,
             "missing_fields": verdict.missing_mandatory,
@@ -253,18 +453,25 @@ async def process_intake_turn(
         },
     )
 
-    # --- STEP 6: Non-Blocking TTS (fallback to text reply if Gnani TTS fails) ---
-    spoken_text = re.sub(r"\s*\(GH-[A-Z0-9]+\)\s*$", "", reply_text).strip()
-    reply_audio: Optional[bytes] = None
-    try:
-        reply_audio = await synthesize_speech(spoken_text, language_code=detected_lang)
-    except Exception:
-        logger.warning("[TTS] Failed for case=%s lang=%s; falling back to text reply", case_id, detected_lang, exc_info=True)
-        log_case_audit_event(case_id=case_id, event_type="tts_fallback", details={"language": detected_lang})
+    logger.info(
+        "[Pipeline] case=%s name=%s lang=%s category=%s route=%s missing=%s loop=%d",
+        case_id,
+        applicant_name,
+        detected_lang,
+        record.category,
+        verdict.route_to,
+        verdict.missing_mandatory,
+        followup_count,
+    )
+
+    # --- STEP 6: Non-Blocking Vachana TTS (fallback to text reply if TTS fails) ---
+    reply_audio = await _synthesize_safe(case_id, reply_text, detected_lang, mode=prosody_mode)
 
     return {
         "case": saved_case,
         "verdict": verdict.model_dump(),
         "reply_text": reply_text,
         "reply_audio_bytes": reply_audio,
+        "summary_text": summary_text,
+        "reply_markup": reply_markup,
     }

@@ -1,21 +1,33 @@
-"""Soft cybercrime.gov.in readiness check & follow-up field selector."""
+"""NCRP mandatory readiness validator enforcing National ID, applicant name, and confirmation."""
 
 # app/services/validator.py
-from app.config import get_settings
+from pathlib import Path
+
 from app.schemas import ExtractedCaseRecord, ValidationVerdict
 
-# Mandatory fields that trigger adaptive native-language follow-up until captured (or cap reached)
+# Mandatory fields that must be collected before moving to user confirmation
 CORE_GOLDEN_HOUR_FIELDS: dict[str, list[str]] = {
-    "financial_fraud": ["bank_wallet_merchant", "utr_number", "monetary_loss", "incident_timestamp"],
-    "identity_theft": ["incident_timestamp", "incident_details"],
-    "extortion": ["incident_timestamp", "incident_details"],
-    "unauthorized_access": ["incident_timestamp", "incident_details"],
-    "other_cybercrime": ["incident_timestamp", "incident_details"],
+    "financial_fraud": [
+        "applicant_name",
+        "incident_timestamp",
+        "incident_details",
+        "complainant_id_uri",
+        "bank_wallet_merchant",
+        "utr_number",
+        "transaction_date",
+        "monetary_loss",
+        "media_uris",
+    ],
+    "identity_theft": ["applicant_name", "incident_timestamp", "incident_details", "complainant_id_uri", "media_uris"],
+    "extortion": ["applicant_name", "incident_timestamp", "incident_details", "complainant_id_uri", "media_uris"],
+    "unauthorized_access": ["applicant_name", "incident_timestamp", "incident_details", "complainant_id_uri", "media_uris"],
+    "other_cybercrime": ["applicant_name", "incident_timestamp", "incident_details", "complainant_id_uri", "media_uris"],
 }
 
-# Full NCRP mandatory checklist (flagged for investigator)
-NCRP_MANDATORY_BASE = ["incident_timestamp", "incident_details", "complainant_id_uri", "media_uris"]
+NCRP_MANDATORY_BASE = ["applicant_name", "incident_timestamp", "incident_details", "complainant_id_uri", "media_uris"]
 NCRP_MANDATORY_FINANCIAL = ["bank_wallet_merchant", "utr_number", "transaction_date", "monetary_loss"]
+
+_EVIDENCE_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def _is_filled(value) -> bool:
@@ -30,24 +42,39 @@ def _is_filled(value) -> bool:
     return True
 
 
+def _has_evidence_attachment(record: ExtractedCaseRecord) -> bool:
+    """Audio voice notes alone do not satisfy NCRP screenshot/evidence attachment #5."""
+    for uri in record.media_uris or []:
+        if uri == record.complainant_id_uri:
+            continue
+        if Path(uri).suffix.lower() in _EVIDENCE_IMAGE_EXTS:
+            return True
+    return False
+
+
 def evaluate_ncrp_readiness(
     record: ExtractedCaseRecord,
     followup_count: int = 0,
 ) -> ValidationVerdict:
     """
-    Adaptive NCRP validation:
-    - Audits all cybercrime.gov.in mandatory + optional fields.
-    - Routes to `followup` whenever any core mandatory field for the category is missing
-      (until `max_followup_loops` is reached so victims are never trapped in a loop).
+    Strict-mandatory NCRP validation:
+    - Never advances past intake without applicant_name and complainant National ID soft copy.
+    - Requires payment screenshot/evidence image + all financial fields for financial_fraud.
+    - Routes to `confirm` once every mandatory field is captured (inline confirmation before submission).
     """
-    settings = get_settings()
     warnings = list(record.ncrp_warnings)
 
     mandatory_keys = list(NCRP_MANDATORY_BASE)
     if record.category == "financial_fraud":
         mandatory_keys.extend(NCRP_MANDATORY_FINANCIAL)
 
-    missing_mandatory = [k for k in mandatory_keys if not _is_filled(getattr(record, k, None))]
+    missing_mandatory: list[str] = []
+    for key in mandatory_keys:
+        if key == "media_uris":
+            if not _has_evidence_attachment(record):
+                missing_mandatory.append(key)
+        elif not _is_filled(getattr(record, key, None)):
+            missing_mandatory.append(key)
 
     if record.incident_details and len(record.incident_details) < 200:
         warnings.append(
@@ -64,19 +91,13 @@ def evaluate_ncrp_readiness(
     filled_mandatory = len(mandatory_keys) - len(missing_mandatory)
     score = round(filled_mandatory / max(len(mandatory_keys), 1), 2)
 
-    core_keys = CORE_GOLDEN_HOUR_FIELDS.get(record.category, ["incident_timestamp", "incident_details"])
-    missing_core = [k for k in core_keys if not _is_filled(getattr(record, k, None))]
-    loop_cap_hit = followup_count >= settings.max_followup_loops
-
-    if record.confidence < 0.45 and loop_cap_hit:
-        route = "manual_review"
-    elif not missing_core or loop_cap_hit:
-        route = "handoff"
+    if not missing_mandatory:
+        route = "confirm"
     else:
         route = "followup"
 
     return ValidationVerdict(
-        is_ready_for_handoff=(route == "handoff"),
+        is_ready_for_handoff=(route == "confirm"),
         readiness_score=score,
         missing_mandatory=missing_mandatory,
         missing_optional=missing_optional,

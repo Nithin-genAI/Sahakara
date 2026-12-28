@@ -87,6 +87,7 @@ You are a golden-hour cybercrime intake extractor aligned with India's cybercrim
 Analyze the victim's transcript (which may be in any Indian language), prior turns, and any uploaded image in ONE pass.
 Return ONLY valid JSON matching this exact structure:
 {
+  "applicant_name": "string or null (complainant/victim full name ONLY if explicitly stated or visible on their National ID; never a suspect or merchant name)",
   "category": "financial_fraud | identity_theft | extortion | unauthorized_access | other_cybercrime",
   "sub_category": "string or null (e.g., UPI Fraud, Phishing, Sextortion)",
   "detected_language": "hi-IN | en-IN | bn-IN | gu-IN | kn-IN | ml-IN | mr-IN | pa-IN | ta-IN | te-IN",
@@ -108,10 +109,11 @@ Return ONLY valid JSON matching this exact structure:
   "confidence": "float between 0.0 and 1.0"
 }
 Rules:
-- Convert relative time phrases ("10 mins ago", "today morning", "yesterday", "last night") into ISO-8601 (+05:30) using the Current IST reference time provided in the user message. Return null only when no date or time cue is given.
+- Convert relative date/day/time phrases ("today 10 mins ago", "this morning", "yesterday night", "last Friday") into full ISO-8601 (+05:30) using the Current IST date, day, and time provided in the user message. Return null only when no date or time cue exists in text or screenshot.
+- When a payment screenshot is attached, read exact transaction date/time, UTR/transaction ID, amount, and bank/wallet directly from the screenshot (prefer screenshot values over spoken estimates).
+- Classify uploaded_image_type accurately: "national_id" for Aadhaar/PAN/Voter ID/DL/Passport photos, "transaction_evidence" for UPI/bank/payment screenshots or scam chat evidence, "suspect_photo" for suspect face photos.
 - Set detected_language to the BCP-47 Indian language code matching the victim's latest message text.
 - NEVER output complainant government ID numbers (mask as [AADHAAR_MASKED] or [PAN_MASKED] if seen).
-- Prefer screenshot values over spoken estimates for UTR, amount, bank/wallet, and transaction date.
 - Preserve existing known facts unless the new turn explicitly corrects them. Do not fabricate facts; return null for unknown fields.
 """.strip()
 
@@ -123,7 +125,8 @@ async def extract_incident_single_pass(
     conversation_history: list[dict] | None = None,
 ) -> dict:
     """Single-pass Vision + Text extraction via AMD Token Lab open-weight VLM."""
-    now_ist = datetime.now(IST).isoformat(timespec="seconds")
+    now_ist = datetime.now(IST)
+    ist_ref = f"{now_ist.strftime('%A, %d %B %Y, %I:%M:%S %p IST')} ({now_ist.isoformat(timespec='seconds')})"
     history_text = json.dumps(conversation_history or [], ensure_ascii=False)
     context_text = json.dumps(existing_context or {}, ensure_ascii=False)
 
@@ -131,7 +134,7 @@ async def extract_incident_single_pass(
         {
             "type": "text",
             "text": (
-                f"Current IST reference datetime: {now_ist}\n"
+                f"Current IST date, day, and time: {ist_ref}\n"
                 f"Existing known fields: {context_text}\n"
                 f"Recent conversation turns: {history_text}\n"
                 f"New victim message/transcript:\n{masked_transcript}"
@@ -162,15 +165,18 @@ async def extract_incident_single_pass(
 
 
 async def draft_native_reply(
-    mode: Literal["followup", "handoff"],
+    mode: Literal["followup", "confirm", "handoff", "new_case"],
     language_code: str,
     category: str,
     case_id: str,
     missing_phrases: list[str] | None = None,
     captured_summary: str = "",
+    applicant_name: Optional[str] = None,
+    is_first_turn: bool = False,
 ) -> str:
     """Generate a natural, TTS-friendly reply in the victim's detected language."""
     missing = missing_phrases or []
+    name_ctx = f"Address the applicant warmly by name: {applicant_name}.\n" if applicant_name else ""
     tts_rules = (
         "Output ONLY natural spoken plain text in the target language. "
         "Do NOT include raw schema keys, underscores, markdown, bullet points, or parenthetical English translations. "
@@ -178,28 +184,50 @@ async def draft_native_reply(
     )
 
     if mode == "followup":
-        context_line = f"What the victim already told us: {captured_summary}\n" if captured_summary else ""
+        context_line = f"What is already captured: {captured_summary}\n" if captured_summary else ""
+        if is_first_turn:
+            prompt = (
+                f"Write a calm, empathetic, official cybercrime intake opening strictly in language '{language_code}'.\n"
+                f"{name_ctx}{context_line}"
+                f"Acknowledge their message and politely request ALL of these remaining mandatory items so we can register the official complaint: "
+                f"{', '.join(missing)}. Mention they can send details by voice note, text, or photos/screenshots. "
+                f"Note that a clear photo of their government ID is mandatory before submission. "
+                f"Do NOT mention any case ID code. Keep it concise (2 to 3 short spoken sentences, under 65 words).\n{tts_rules}"
+            )
+        else:
+            prompt = (
+                f"Write a calm, empathetic 2-sentence cybercrime intake follow-up strictly in language '{language_code}'.\n"
+                f"{name_ctx}Incident category: {category}.\n"
+                f"{context_line}"
+                f"Briefly acknowledge what was just received, then politely ask ONLY for these remaining mandatory items: "
+                f"{', '.join(missing)}. Mention they can reply with a voice note, text, or screenshot/photo. "
+                f"Do NOT mention any case ID code. Keep it under 40 words.\n{tts_rules}"
+            )
+        fallback = f"Thank you. Please share the {', '.join(missing)} by voice note, text, or photo."
+    elif mode == "confirm":
         prompt = (
-            f"Write a calm, empathetic 2-sentence cybercrime intake reply strictly in language '{language_code}'.\n"
-            f"Incident category: {category}.\n"
-            f"{context_line}"
-            f"Briefly acknowledge the details already shared, then politely ask ONLY for these missing items: "
-            f"{', '.join(missing)}. Mention they can reply with a voice note or screenshot. "
-            f"Do NOT read out any case ID code. Keep it under 35 words.\n{tts_rules}"
+            f"Write a calm 2-sentence message strictly in language '{language_code}'.\n"
+            f"{name_ctx}"
+            f"Tell the applicant we have gathered all required details for their cybercrime report and ask them to review the summary card shown and tap Confirm and Submit to file it. "
+            f"Do NOT include any case ID code. Keep it under 30 words.\n{tts_rules}"
         )
-        fallback = f"We received your report. Please share the {', '.join(missing)} by voice note or screenshot."
+        fallback = "All required details are ready. Please review the summary and tap Confirm and Submit."
+    elif mode == "new_case":
+        prompt = (
+            f"Write a calm, helpful 2-sentence greeting strictly in language '{language_code}'.\n"
+            f"{name_ctx}"
+            f"Tell the user a new cybercrime report has started and invite them to explain what happened by voice note, text, or screenshot. "
+            f"Do NOT include any case ID code. Keep it under 30 words.\n{tts_rules}"
+        )
+        fallback = "A new report has started. Please tell us what happened by voice note, text, or screenshot."
     else:
-        id_note = (
-            " Gently add that they can send a photo of their government ID later if available."
-            if any("government ID" in m.lower() for m in missing)
-            else ""
-        )
         prompt = (
-            f"Write a calm, reassuring 1 to 2 sentence cybercrime intake confirmation strictly in language '{language_code}'. "
-            f"Confirm the report has been saved and forwarded to the cybercrime response team.{id_note} "
-            f"Keep it under 30 words. Do NOT include the case reference code in the spoken sentence.\n{tts_rules}"
+            f"Write a calm, reassuring 1 to 2 sentence cybercrime intake confirmation strictly in language '{language_code}'.\n"
+            f"{name_ctx}"
+            f"Confirm their official report has been submitted and forwarded to the cybercrime response team. "
+            f"Keep it under 30 words. Do NOT include any case ID code.\n{tts_rules}"
         )
-        fallback = "Thank you. Your report has been saved and forwarded to our cybercrime response team."
+        fallback = "Thank you. Your report has been submitted and forwarded to our cybercrime response team."
 
     try:
         raw_reply = await _chat_completion([{"role": "user", "content": prompt}], temperature=0.2)
