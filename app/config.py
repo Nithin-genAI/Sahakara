@@ -9,7 +9,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     gnani_api_key: str = ""
-    stt_long_audio_mode: str = "chunk"  # "chunk" | "batch"
     stt_language_candidates: str = "hi-IN,en-IN,kn-IN,ta-IN"
 
     amd_tokenlab_api_key: str = ""
@@ -22,7 +21,7 @@ class Settings(BaseSettings):
     supabase_service_role_key: str = ""
     supabase_bucket: str = "cybercrime-evidence"
 
-    max_followup_loops: int = 1
+    max_followup_loops: int = 2
     vlm_max_concurrent: int = 4
 
 

@@ -1,6 +1,7 @@
 """FastAPI app: Telegram webhook + local /test endpoint."""
 
 # app/main.py
+import logging
 import time
 from collections import defaultdict
 from typing import Optional
@@ -13,6 +14,9 @@ from app.services.telegram_client import (
     send_text_reply,
     send_voice_reply,
 )
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Golden-Hour Cybercrime Intake API", version="0.1.0")
 
@@ -35,30 +39,33 @@ async def _handle_telegram_update(update: dict) -> None:
     if not chat_id or is_rate_limited(chat_id):
         return
 
-    text_msg = msg.get("text") or msg.get("caption")
-    audio_bytes, audio_name = None, "voice.ogg"
-    image_bytes, image_name = None, "screenshot.jpg"
+    try:
+        text_msg = msg.get("text") or msg.get("caption")
+        audio_bytes, audio_name = None, "voice.ogg"
+        image_bytes, image_name = None, "screenshot.jpg"
 
-    if voice := msg.get("voice") or msg.get("audio"):
-        audio_bytes, audio_name = await download_telegram_file(voice["file_id"])
-    if photos := msg.get("photo"):
-        # Telegram sends multiple resolutions; last item is highest quality
-        image_bytes, image_name = await download_telegram_file(photos[-1]["file_id"])
+        if voice := msg.get("voice") or msg.get("audio"):
+            audio_bytes, audio_name = await download_telegram_file(voice["file_id"])
+        if photos := msg.get("photo"):
+            # Telegram sends multiple resolutions; last item is highest quality
+            image_bytes, image_name = await download_telegram_file(photos[-1]["file_id"])
 
-    result = await process_intake_turn(
-        chat_id=chat_id,
-        text_message=text_msg,
-        audio_bytes=audio_bytes,
-        audio_filename=audio_name,
-        image_bytes=image_bytes,
-        image_filename=image_name,
-        raw_metadata={"telegram_message_id": msg.get("message_id")},
-    )
+        result = await process_intake_turn(
+            chat_id=chat_id,
+            text_message=text_msg,
+            audio_bytes=audio_bytes,
+            audio_filename=audio_name,
+            image_bytes=image_bytes,
+            image_filename=image_name,
+            raw_metadata={"telegram_message_id": msg.get("message_id")},
+        )
 
-    if result.get("reply_audio_bytes"):
-        await send_voice_reply(chat_id, result["reply_audio_bytes"], result["reply_text"])
-    else:
-        await send_text_reply(chat_id, result["reply_text"])
+        if result.get("reply_audio_bytes"):
+            await send_voice_reply(chat_id, result["reply_audio_bytes"], result["reply_text"])
+        else:
+            await send_text_reply(chat_id, result["reply_text"])
+    except Exception:
+        logger.exception("[Telegram] Failed processing update for chat_id=%s", chat_id)
 
 
 @app.post("/webhook/telegram")

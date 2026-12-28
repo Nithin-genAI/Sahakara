@@ -24,7 +24,8 @@ async def download_telegram_file(file_id: str) -> tuple[bytes, str]:
 
 async def send_text_reply(chat_id: str, text: str) -> None:
     async with httpx.AsyncClient(timeout=20.0) as client:
-        await client.post(_bot_api("sendMessage"), json={"chat_id": chat_id, "text": text})
+        resp = await client.post(_bot_api("sendMessage"), json={"chat_id": chat_id, "text": text})
+        resp.raise_for_status()
 
 
 async def send_voice_reply(chat_id: str, audio_bytes: bytes, caption: str) -> None:
@@ -32,4 +33,5 @@ async def send_voice_reply(chat_id: str, audio_bytes: bytes, caption: str) -> No
     async with httpx.AsyncClient(timeout=30.0) as client:
         files = {"voice": ("reply.ogg", audio_bytes, "audio/ogg")}
         data = {"chat_id": chat_id, "caption": caption[:1024]}
-        await client.post(_bot_api("sendVoice"), data=data, files=files)
+        resp = await client.post(_bot_api("sendVoice"), data=data, files=files)
+        resp.raise_for_status()
