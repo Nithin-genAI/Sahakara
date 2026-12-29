@@ -57,6 +57,22 @@ async def send_voice_reply(chat_id: str, audio_bytes: bytes, caption: str) -> No
         resp.raise_for_status()
 
 
+async def send_document_reply(
+    chat_id: str,
+    file_bytes: bytes,
+    filename: str,
+    caption: str = "",
+) -> None:
+    """Send generated PDF acknowledgement receipt directly to the Telegram chat."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        files = {"document": (filename, file_bytes, "application/pdf")}
+        data: dict = {"chat_id": chat_id}
+        if caption:
+            data["caption"] = caption[:1024]
+        resp = await client.post(_bot_api("sendDocument"), data=data, files=files)
+        resp.raise_for_status()
+
+
 async def answer_callback_query(callback_query_id: str, text: str = "") -> None:
     payload: dict = {"callback_query_id": callback_query_id}
     if text:

@@ -3,8 +3,9 @@
 # app/services/storage.py
 import logging
 import mimetypes
+import time
 from functools import lru_cache
-from typing import Optional
+from typing import Callable, Optional, TypeVar
 
 from supabase import Client, create_client
 
@@ -13,6 +14,23 @@ from app.schemas import ExtractedCaseRecord, RawEvidenceArtifact
 from app.services.masking import compute_sha256
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+
+def _with_retry(op_name: str, fn: Callable[[], _T], retries: int = 2) -> _T:
+    """Retry transient Supabase network/API hiccups before propagating."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                delay = 0.3 * (attempt + 1)
+                logger.warning("[Storage] %s failed (attempt %d/%d), retrying in %.1fs: %s", op_name, attempt + 1, retries + 1, delay, exc)
+                time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 # Local fallback / fast sliding-window memory caches
 _MEM_RAW_INGEST: list[dict] = []
@@ -53,21 +71,27 @@ def persist_raw_evidence(
     sb = get_supabase()
 
     if sb:
-        sb.storage.from_(settings.supabase_bucket).upload(
-            path=storage_path,
-            file=raw_bytes,
-            file_options={"upsert": "true", "content-type": content_type},
+        _with_retry(
+            f"storage.upload:{storage_path}",
+            lambda: sb.storage.from_(settings.supabase_bucket).upload(
+                path=storage_path,
+                file=raw_bytes,
+                file_options={"upsert": "true", "content-type": content_type},
+            ),
         )
         storage_uri = f"storage://{settings.supabase_bucket}/{storage_path}"
-        sb.table("raw_ingest_events").insert(
-            {
-                "case_id": case_id,
-                "media_type": media_type,
-                "storage_uri": storage_uri,
-                "file_hash": file_hash,
-                "raw_payload": raw_payload,
-            }
-        ).execute()
+        _with_retry(
+            f"raw_ingest_events.insert:{case_id}",
+            lambda: sb.table("raw_ingest_events").insert(
+                {
+                    "case_id": case_id,
+                    "media_type": media_type,
+                    "storage_uri": storage_uri,
+                    "file_hash": file_hash,
+                    "raw_payload": raw_payload,
+                }
+            ).execute(),
+        )
     else:
         storage_uri = f"local://{storage_path}"
         _MEM_RAW_INGEST.append(
@@ -94,7 +118,10 @@ def upsert_case_record(record: ExtractedCaseRecord) -> dict:
     payload = record.model_dump()
     sb = get_supabase()
     if sb:
-        sb.table("cybercrime_cases").upsert(payload, on_conflict="case_id").execute()
+        _with_retry(
+            f"cybercrime_cases.upsert:{record.case_id}",
+            lambda: sb.table("cybercrime_cases").upsert(payload, on_conflict="case_id").execute(),
+        )
     else:
         _MEM_CASES[record.case_id] = payload
     return payload
@@ -240,8 +267,14 @@ def save_session(chat_id: str, session_data: dict) -> None:
 
 
 def get_case(case_id: str) -> Optional[dict]:
+    normalized_id = (case_id or "").strip().upper()
+    if not normalized_id:
+        return None
     sb = get_supabase()
     if sb:
-        res = sb.table("cybercrime_cases").select("*").eq("case_id", case_id).maybe_single().execute()
+        res = _with_retry(
+            f"cybercrime_cases.get:{normalized_id}",
+            lambda: sb.table("cybercrime_cases").select("*").eq("case_id", normalized_id).maybe_single().execute(),
+        )
         return res.data if res else None
-    return _MEM_CASES.get(case_id)
+    return _MEM_CASES.get(normalized_id)

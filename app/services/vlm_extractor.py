@@ -82,6 +82,58 @@ def _clean_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+IMAGE_OCR_SYSTEM_PROMPT = """
+You are a document OCR and classification reader for India's cybercrime intake (NCRP).
+Read the attached image carefully and return ONLY valid JSON:
+{
+  "document_type": "national_id | transaction_evidence | suspect_photo | other",
+  "id_type": "Aadhaar Card | PAN Card | Voter ID | Driving License | Passport | null",
+  "extracted_text": "All visible text verbatim: names, dates, times, amounts, UTR/RRN/Transaction IDs, UPI IDs, bank/app names, phone numbers, URLs, status. Mask any Aadhaar/PAN/card numbers as [AADHAAR_MASKED], [PAN_MASKED], or [CARD_MASKED].",
+  "brief_description": "One short sentence describing what this image is."
+}
+Rules:
+- If the image shows Aadhaar, PAN, Voter ID, Driving License, or Passport, set document_type="national_id" and set id_type accurately.
+- If it shows a UPI/PhonePe/GPay/Paytm/bank payment receipt, debit SMS, or scam chat screenshot, set document_type="transaction_evidence".
+- If it shows only a person's photo (not an ID card), set document_type="suspect_photo".
+- Copy UTR numbers, amounts, dates, times, and names accurately from the image. Never fabricate text.
+""".strip()
+
+
+async def _extract_image_text_first(img_bytes: bytes) -> dict:
+    """Step 2a: Focused Vision OCR + document classification before reasoning."""
+    b64 = base64.b64encode(img_bytes).decode("utf-8")
+    raw_ocr = await _chat_completion(
+        [
+            {"role": "system", "content": IMAGE_OCR_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Extract all visible text and classify this document/image."},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            },
+        ],
+        temperature=0.0,
+        json_mode=True,
+    )
+    parsed = _parse_json_safe(raw_ocr)
+    ocr_text, ocr_masked_ids = mask_sensitive_ids(str(parsed.get("extracted_text") or ""))
+    result = {
+        "document_type": parsed.get("document_type") or "other",
+        "id_type": parsed.get("id_type"),
+        "extracted_text": ocr_text,
+        "brief_description": str(parsed.get("brief_description") or ""),
+        "_masked_ids": ocr_masked_ids,
+    }
+    logger.info(
+        "[VLM-OCR] doc_type=%s id_type=%s chars=%d",
+        result["document_type"],
+        result["id_type"],
+        len(ocr_text),
+    )
+    return result
+
+
 EXTRACTION_SYSTEM_PROMPT = """
 You are a golden-hour cybercrime intake extractor aligned with India's cybercrime.gov.in (NCRP) portal.
 Analyze the victim's transcript (which may be in any Indian language), prior turns, and any uploaded image in ONE pass.
@@ -124,43 +176,58 @@ async def extract_incident_single_pass(
     existing_context: dict | None = None,
     conversation_history: list[dict] | None = None,
 ) -> dict:
-    """Single-pass Vision + Text extraction via AMD Token Lab open-weight VLM."""
+    """
+    Two-step Vision-first extraction via AMD Token Lab:
+    - If image(s) are attached, FIRST extract verbatim masked text & doc type from the vision model.
+    - THEN reason strictly over the transcript + extracted image text + IST reference + history.
+    """
     now_ist = datetime.now(IST)
     ist_ref = f"{now_ist.strftime('%A, %d %B %Y, %I:%M:%S %p IST')} ({now_ist.isoformat(timespec='seconds')})"
     history_text = json.dumps(conversation_history or [], ensure_ascii=False)
     context_text = json.dumps(existing_context or {}, ensure_ascii=False)
 
-    user_content: list[dict] = [
-        {
-            "type": "text",
-            "text": (
-                f"Current IST date, day, and time: {ist_ref}\n"
-                f"Existing known fields: {context_text}\n"
-                f"Recent conversation turns: {history_text}\n"
-                f"New victim message/transcript:\n{masked_transcript}"
-            ),
-        }
-    ]
-
+    ocr_results: list[dict] = []
+    extra_ocr_masked: list[str] = []
     for img_bytes in (image_bytes_list or [])[:3]:
-        b64 = base64.b64encode(img_bytes).decode("utf-8")
-        user_content.append(
-            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-        )
+        ocr = await _extract_image_text_first(img_bytes)
+        extra_ocr_masked.extend(ocr.pop("_masked_ids", []))
+        ocr_results.append(ocr)
+
+    ocr_section = (
+        f"Extracted image/document OCR text (from attached screenshot(s)/photo(s)): "
+        f"{json.dumps(ocr_results, ensure_ascii=False)}\n"
+        if ocr_results
+        else ""
+    )
+    user_text = (
+        f"Current IST date, day, and time: {ist_ref}\n"
+        f"Existing known fields: {context_text}\n"
+        f"Recent conversation turns: {history_text}\n"
+        f"{ocr_section}"
+        f"New victim message/transcript:\n{masked_transcript}"
+    )
 
     raw_content = await _chat_completion(
         [
             {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
+            {"role": "user", "content": user_text},
         ],
         temperature=0.1,
         json_mode=True,
     )
     parsed = _parse_json_safe(raw_content)
 
+    # Preserve authoritative document classification from Vision OCR pass if reasoning left it null
+    if ocr_results:
+        primary_ocr = ocr_results[0]
+        if not parsed.get("uploaded_image_type") and primary_ocr.get("document_type"):
+            parsed["uploaded_image_type"] = primary_ocr["document_type"]
+        if not parsed.get("complainant_id_type") and primary_ocr.get("id_type"):
+            parsed["complainant_id_type"] = primary_ocr["id_type"]
+
     details_masked, extra_ids = mask_sensitive_ids(parsed.get("incident_details") or "")
     parsed["incident_details"] = sanitize_for_ncrp(details_masked)
-    parsed["_extra_masked_ids"] = extra_ids
+    parsed["_extra_masked_ids"] = sorted(set(extra_ids) | set(extra_ocr_masked))
     return parsed
 
 

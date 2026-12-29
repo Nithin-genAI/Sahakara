@@ -20,6 +20,7 @@ from app.services.telegram_client import (
     download_telegram_file,
     edit_message_text,
     register_bot_commands,
+    send_document_reply,
     send_text_reply,
     send_voice_reply,
 )
@@ -70,6 +71,8 @@ async def _handle_callback_query(cb: dict) -> None:
             if not res.get("ok"):
                 await send_text_reply(chat_id, res["message"])
                 return
+            if res.get("already_submitted"):
+                return
             if message_id:
                 await edit_message_text(
                     chat_id,
@@ -77,12 +80,17 @@ async def _handle_callback_query(cb: dict) -> None:
                     f"✅ Report {case_id} confirmed & submitted.\nUse /new_case anytime to file another report.",
                     reply_markup={"inline_keyboard": []},
                 )
-            if res.get("already_submitted"):
-                return
             if res.get("reply_audio_bytes"):
                 await send_voice_reply(chat_id, res["reply_audio_bytes"], res["reply_text"])
             else:
                 await send_text_reply(chat_id, res["reply_text"])
+            if res.get("receipt_pdf_bytes"):
+                await send_document_reply(
+                    chat_id,
+                    res["receipt_pdf_bytes"],
+                    res["receipt_filename"],
+                    caption=f"Acknowledgement receipt for {case_id}",
+                )
 
         elif data.startswith("edit_case:"):
             case_id = data.split(":", 1)[1]
@@ -101,6 +109,11 @@ async def _handle_callback_query(cb: dict) -> None:
             await answer_callback_query(cb_id)
     except Exception:
         logger.exception("[Telegram] Failed callback_query data=%s chat_id=%s", data, chat_id)
+        try:
+            await answer_callback_query(cb_id, "Could not process action.")
+            await send_text_reply(chat_id, "Sorry, I could not process that button right now. Please try again.")
+        except Exception:
+            logger.warning("[Telegram] Failed sending callback error notice for chat_id=%s", chat_id)
 
 
 async def _handle_telegram_update(update: dict) -> None:
@@ -154,6 +167,13 @@ async def _handle_telegram_update(update: dict) -> None:
             await send_text_reply(chat_id, result["summary_text"], reply_markup=result["reply_markup"])
     except Exception:
         logger.exception("[Telegram] Failed processing update for chat_id=%s", chat_id)
+        try:
+            await send_text_reply(
+                chat_id,
+                "Sorry, something went wrong while processing that message. Please try again in a moment.",
+            )
+        except Exception:
+            logger.warning("[Telegram] Failed sending error fallback message for chat_id=%s", chat_id)
 
 
 @app.post("/webhook/telegram")
