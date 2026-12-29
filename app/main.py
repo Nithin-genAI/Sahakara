@@ -2,13 +2,20 @@
 
 # app/main.py
 import logging
-import time
-from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 
+from middleware.middleware import (
+    bind_audit_context,
+    check_rate_limit,
+    extract_telegram_actor,
+    record_user_audit,
+    sanitize_prompt_input,
+    validate_api_request,
+    validate_telegram_webhook,
+)
 from app.services.pipeline import (
     confirm_and_submit_case,
     process_intake_turn,
@@ -41,20 +48,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Golden-Hour Cybercrime Intake API", version="0.1.0", lifespan=lifespan)
 
-# Step 6: Lightweight per-user rate limiter (max 8 messages / 60s)
-_RATE_WINDOW: dict[str, list[float]] = defaultdict(list)
 
-
-def is_rate_limited(user_key: str, max_hits: int = 8, window_sec: int = 60) -> bool:
-    now = time.time()
-    _RATE_WINDOW[user_key] = [t for t in _RATE_WINDOW[user_key] if now - t < window_sec]
-    if len(_RATE_WINDOW[user_key]) >= max_hits:
-        return True
-    _RATE_WINDOW[user_key].append(now)
-    return False
-
-
-async def _handle_callback_query(cb: dict) -> None:
+async def _handle_callback_query(cb: dict, actor: dict) -> None:
     cb_id = cb.get("id", "")
     data = cb.get("data", "")
     msg = cb.get("message") or {}
@@ -63,6 +58,8 @@ async def _handle_callback_query(cb: dict) -> None:
     if not cb_id or not chat_id:
         return
 
+    bind_audit_context(**actor, source="telegram_callback")
+    record_user_audit(actor, "callback_query", meta={"data": data[:80]})
     try:
         if data.startswith("confirm_case:"):
             case_id = data.split(":", 1)[1]
@@ -116,18 +113,36 @@ async def _handle_callback_query(cb: dict) -> None:
             logger.warning("[Telegram] Failed sending callback error notice for chat_id=%s", chat_id)
 
 
-async def _handle_telegram_update(update: dict) -> None:
+async def _handle_telegram_update(update: dict, actor: Optional[dict] = None) -> None:
+    actor = actor or extract_telegram_actor(update)
     if cb := update.get("callback_query"):
-        await _handle_callback_query(cb)
+        await _handle_callback_query(cb, actor)
         return
 
     msg = update.get("message") or {}
     chat_id = str(msg.get("chat", {}).get("id", ""))
-    if not chat_id or is_rate_limited(chat_id):
+    rate_key = actor.get("user_id") or chat_id
+    if not chat_id:
+        return
+    if check_rate_limit(rate_key):
+        record_user_audit(actor, "rate_limited")
         return
 
+    bind_audit_context(**actor, source="telegram")
     try:
-        text_msg = msg.get("text") or msg.get("caption")
+        raw_text_msg = msg.get("text") or msg.get("caption")
+        text_msg, security_flags = sanitize_prompt_input(raw_text_msg)
+        if not text_msg and raw_text_msg is None:
+            text_msg = None
+        record_user_audit(
+            actor,
+            "telegram_message",
+            meta={
+                "has_audio": bool(msg.get("voice") or msg.get("audio")),
+                "has_photo": bool(msg.get("photo")),
+                "security_flags": security_flags,
+            },
+        )
         # Lower-left Menu command (/new_case) or button text starts a fresh case
         if text_msg and text_msg.strip().split()[0].split("@")[0].lower() in {"/new_case", "new_case"}:
             started = await start_new_case(chat_id)
@@ -179,27 +194,37 @@ async def _handle_telegram_update(update: dict) -> None:
 @app.post("/webhook/telegram")
 async def telegram_webhook(request: Request, background_tasks: BackgroundTasks):
     update = await request.json()
-    background_tasks.add_task(_handle_telegram_update, update)
+    actor = extract_telegram_actor(update)
+    validate_telegram_webhook(request, actor)
+    background_tasks.add_task(_handle_telegram_update, update, actor)
     return {"ok": True}
 
 
 @app.post("/api/intake/test")
 async def test_intake_endpoint(
+    request: Request,
     chat_id: str = Form("demo-user-1"),
+    username: Optional[str] = Form(None),
     text: Optional[str] = Form(None),
     audio: Optional[UploadFile] = File(None),
     image: Optional[UploadFile] = File(None),
 ):
     """Test the full Gnani + AMD Token Lab + Masking pipeline directly in Swagger UI."""
-    if is_rate_limited(chat_id):
+    validate_api_request(request)
+    if check_rate_limit(chat_id):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    sanitized_text, flags = sanitize_prompt_input(text) if text else (None, [])
+    actor = {"user_id": chat_id, "username": username, "display_name": username, "chat_id": chat_id}
+    bind_audit_context(**actor, source="api_test")
+    record_user_audit(actor, "api_intake_test", meta={"security_flags": flags})
 
     audio_bytes = await audio.read() if audio else None
     image_bytes = await image.read() if image else None
 
     result = await process_intake_turn(
         chat_id=chat_id,
-        text_message=text,
+        text_message=sanitized_text,
         audio_bytes=audio_bytes,
         audio_filename=audio.filename if audio else "voice.ogg",
         image_bytes=image_bytes,

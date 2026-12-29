@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     max_followup_loops: int = 2
     vlm_max_concurrent: int = 4
 
+    # Optional middleware auth & allowlist (blank = disabled for local dev)
+    telegram_webhook_secret: str = ""
+    api_auth_token: str = ""
+    allowed_telegram_user_ids: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:

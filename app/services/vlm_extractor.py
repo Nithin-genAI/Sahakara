@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
@@ -13,6 +14,7 @@ from openai import AsyncOpenAI
 
 from app.config import get_settings
 from app.services.masking import mask_sensitive_ids, sanitize_for_ncrp
+from middleware.middleware import log_llm_audit, sanitize_prompt_input
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +43,7 @@ async def _chat_completion(
     temperature: float = 0.1,
     json_mode: bool = False,
 ) -> str:
-    """Shared AMD Token Lab completion call guarded by the concurrency semaphore."""
+    """Shared AMD Token Lab completion call with semaphore guard and operational audit logging."""
     settings = get_settings()
     client = _get_vlm_client()
     kwargs: dict = {
@@ -52,9 +54,30 @@ async def _chat_completion(
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
 
-    async with _get_semaphore():
-        resp = await client.chat.completions.create(**kwargs)
-    return (resp.choices[0].message.content or "").strip()
+    started = time.perf_counter()
+    try:
+        async with _get_semaphore():
+            resp = await client.chat.completions.create(**kwargs)
+        response_text = (resp.choices[0].message.content or "").strip()
+        log_llm_audit(
+            model=settings.amd_vlm_model,
+            messages=messages,
+            response_text=response_text,
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            usage=getattr(resp, "usage", None),
+            status="ok",
+        )
+        return response_text
+    except Exception as exc:
+        log_llm_audit(
+            model=settings.amd_vlm_model,
+            messages=messages,
+            response_text="",
+            latency_ms=(time.perf_counter() - started) * 1000.0,
+            status="error",
+            error=str(exc),
+        )
+        raise
 
 
 def _parse_json_safe(raw_text: str) -> dict:
@@ -199,12 +222,13 @@ async def extract_incident_single_pass(
         if ocr_results
         else ""
     )
+    safe_transcript, _ = sanitize_prompt_input(masked_transcript, max_chars=4000)
     user_text = (
         f"Current IST date, day, and time: {ist_ref}\n"
         f"Existing known fields: {context_text}\n"
         f"Recent conversation turns: {history_text}\n"
         f"{ocr_section}"
-        f"New victim message/transcript:\n{masked_transcript}"
+        f"New victim message/transcript:\n{safe_transcript}"
     )
 
     raw_content = await _chat_completion(
